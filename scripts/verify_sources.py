@@ -49,6 +49,30 @@ def first_seg(playlist, base):
     return None
 
 
+def resolve_media_segment(url, depth=0):
+    """解析出媒体 playlist 与其首个分片。支持多级（master → media → .ts），最多 3 层。
+    返回 (状态, 分片URL, 媒体playlistURL)：状态 'ok'/'ENDLIST'/'无分片'/'非m3u8'"""
+    if depth > 3:
+        return "层级过深", None, None
+    try:
+        req = urllib.request.Request(url, headers=UA)
+        with urllib.request.urlopen(req, timeout=BUDGET) as r:
+            body = r.read(20000).decode("utf-8", "ignore")
+            final = r.url
+    except Exception as e:
+        return type(e).__name__, None, None
+    if "#EXTM3U" not in body:
+        return "非m3u8", url, None
+    if "#EXT-X-ENDLIST" in body and "#EXTINF" not in body:
+        return "ENDLIST", None, final
+    seg = first_seg(body, final)
+    if not seg:
+        return "无分片(空列表)", None, final
+    if "#EXTINF" in body:
+        return "ok", seg, final          # 媒体 playlist
+    return resolve_media_segment(seg, depth + 1)   # master playlist，继续下钻
+
+
 def pull(url, budget=BUDGET, cap=CAP):
     t0, total = time.time(), 0
     req = urllib.request.Request(url, headers=UA)
@@ -64,20 +88,12 @@ def pull(url, budget=BUDGET, cap=CAP):
 
 
 def measure(url):
-    """门禁①：返回 (kbps, note)"""
+    """门禁①：返回 (kbps, note)，支持多级 playlist"""
     try:
-        req = urllib.request.Request(url, headers=UA)
-        with urllib.request.urlopen(req, timeout=BUDGET) as r:
-            body = r.read(20000).decode("utf-8", "ignore")
-        if "#EXT-X-ENDLIST" in body:
-            return 0, "ENDLIST占位"
-        if "#EXTM3U" in body:
-            seg = first_seg(body, url)
-            if not seg:
-                return 0, "无分片(空列表)"
-            total, cost = pull(seg)
-        else:
-            total, cost = pull(url)
+        status, seg, _ = resolve_media_segment(url)
+        if status != "ok":
+            return 0, status
+        total, cost = pull(seg)
         if total < 5000:
             return 0, "数据太少"
         return total * 8 / cost / 1000, "ok"
@@ -86,7 +102,11 @@ def measure(url):
 
 
 def probe_video(url):
-    """门禁②：返回 (has_video, "WxH"|"", note)"""
+    """门禁②：返回 (状态, "WxH"|"", note)
+
+    状态：True=确认有视频轨；False=确认无视频轨；None=无法确认（宽高为0/超时/探测异常）。
+    宽高必须为正整数才算确认——ffprobe 对部分编码会给 0x0，那种情况不能算通过。
+    """
     try:
         out = subprocess.run(
             ["ffprobe", "-v", "error", "-select_streams", "v:0",
@@ -96,7 +116,10 @@ def probe_video(url):
             capture_output=True, text=True, timeout=25)
         st = json.loads(out.stdout or "{}").get("streams") or []
         if st:
-            return True, f"{st[0].get('width')}x{st[0].get('height')}", ""
+            w, h = st[0].get("width") or 0, st[0].get("height") or 0
+            if w > 0 and h > 0:
+                return True, f"{w}x{h}", ""
+            return None, "", "宽高为0(编码或头信息异常)"
         return False, "", "无视频流"
     except subprocess.TimeoutExpired:
         return None, "", "ffprobe超时"
@@ -105,16 +128,18 @@ def probe_video(url):
 
 
 def loop_check(url, gap=20):
-    """门禁③：返回 (is_loop, note)；None 表示无法判定"""
+    """门禁③：返回 (is_loop, note)；None 表示无法判定。支持多级 playlist（下钻到媒体层取 seq）"""
     try:
         snaps = []
         for i in range(2):
-            req = urllib.request.Request(url, headers=UA)
+            status, seg, media_url = resolve_media_segment(url)
+            if status != "ok" or not media_url:
+                return None, f"无法定位媒体层({status})"
+            req = urllib.request.Request(media_url, headers=UA)
             with urllib.request.urlopen(req, timeout=10) as r:
                 body = r.read(30000).decode("utf-8", "ignore")
             seq = re.search(r"EXT-X-MEDIA-SEQUENCE:(\d+)", body)
             dt = re.search(r"EXT-X-PROGRAM-DATE-TIME:(\S+)", body)
-            seg = first_seg(body, url)
             md5 = ""
             if seg:
                 try:
@@ -150,6 +175,15 @@ def check(item):
         row["verdict"] = "dead"
         return row
     has_v, res, vnote = probe_video(url)
+    if has_v is not True:
+        # 302 跳转/多级 playlist 源（如 miguvideo）原始 URL 偶发探不到视频轨，用首分片补测一次
+        status, seg, _ = resolve_media_segment(url)
+        if seg:
+            hv2, res2, vn2 = probe_video(seg)
+            if hv2 is True:
+                has_v, res, vnote = True, res2, ""
+            else:
+                vnote = f"{vnote}/{vn2}".strip("/")
     if has_v is False:
         row["verdict"] = "audio-only"
         row["note"] = vnote
@@ -165,6 +199,8 @@ def check(item):
         row["verdict"] = "loop"
     elif is_loop is None:
         row["verdict"] = row.get("verdict", "loop-unknown")
+    elif row.get("verdict") == "video-unknown":
+        pass    # 视频轨未确认，不能因「实时」就判通过
     else:
         row["verdict"] = "video-ok"
     return row
@@ -200,7 +236,8 @@ def main():
             print(f"[{i:3d}/{len(jobs)}] {r['verdict']:13s} {r['name'][:16]:18s} "
                   f"{r['kbps']:6d}kbps {r['res']:9s} {r.get('loop','')}", flush=True)
 
-    os.makedirs(os.path.dirname(args.json), exist_ok=True)
+    out_dir = os.path.dirname(os.path.abspath(args.json))
+    os.makedirs(out_dir, exist_ok=True)
     alive = [r for r in rows if r["verdict"] == "video-ok"]
     bad = [r for r in rows if r["verdict"] != "video-ok"]
     payload = {"_meta": {"ran_at": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -209,8 +246,8 @@ def main():
     with open(args.json, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=1)
 
-    # 日报
-    report = os.path.join(ROOT, ".trae", "workspace", "alive.report.md")
+    # 日报与 json 同目录（云端 repo 没有 .trae/workspace）
+    report = os.path.join(out_dir, "alive.report.md")
     with open(report, "w", encoding="utf-8") as f:
         f.write(f"# 直播源体检日报 {payload['_meta']['ran_at']}\n\n")
         f.write(f"- 总数 {len(rows)}｜三重通过 {len(alive)}｜坏源 {len(bad)}\n\n")
