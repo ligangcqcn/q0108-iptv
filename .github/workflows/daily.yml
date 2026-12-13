@@ -1,0 +1,69 @@
+name: Daily Connectivity Report
+
+# 设计说明（重要）：
+# GitHub Actions runner 在境外，用境外 IP 测国内 IPTV 源会大面积误判（跨国带宽/CDN地域限制）。
+# 因此本 workflow 【只做连通性观察与报告，绝不自动删除源】。
+# 真正的体检+清理由国内 PC 执行（scripts\run_maintenance.ps1），准。
+# 本仓库的核心价值是【提供一个稳定的公网 URL 供盒子订阅直播源】。
+
+on:
+  schedule:
+    - cron: '30 20 * * *'   # UTC 20:30 = 北京时间 04:30
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install ffmpeg (门禁②需要 ffprobe)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+
+      - name: Verify sources (仅报告，不修改文件)
+        continue-on-error: true
+        run: |
+          python scripts/verify_sources.py \
+            --m3u sources/final.m3u \
+            --workers 16 \
+            --json report.json
+
+      - name: Write job summary
+        if: always()
+        run: |
+          python - <<'PYEOF'
+          import json, os
+          p = 'report.json'
+          if not os.path.exists(p):
+              print('## 未生成报告\n体检脚本异常，请查看日志。'); raise SystemExit(0)
+          d = json.load(open(p, encoding='utf-8'))
+          m = d['_meta']
+          print(f"## 直播源体检（境外视角，仅供参考）\n")
+          print(f"- 时间：{m['ran_at']}")
+          print(f"- 总数 {m['total']}｜三重通过 {m['ok']}｜异常 {m['bad']}\n")
+          bad = [r for r in d['rows'] if r['verdict'] != 'video-ok']
+          if bad:
+              print("| 频道 | 判定 | 码率 | 备注 |")
+              print("|---|---|---|---|")
+              for r in bad[:40]:
+                  print(f"| {r['name']} | {r['verdict']} | {r['kbps']}kbps | {r.get('note','')} |")
+          else:
+              print("全部通过。")
+          print("\n> 注意：Actions 为境外 IP，判定结果不代表国内实际可用性。以 PC 侧国内体检为准。")
+          PYEOF
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: verify-report
+          path: report.json
+          if-no-files-found: ignore

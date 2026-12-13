@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+"""直播源运维体检（三重门禁）· L2 工具
+
+何时读：定期运维、用户反馈"某台看不了/放录像/4K死机"、准备重建 final.m3u 前。
+用法：
+  python scripts/verify_sources.py                    # 体检 sources/final.m3u，出报告
+  python scripts/verify_sources.py --m3u xxx.m3u      # 体检指定文件
+  python scripts/verify_sources.py --json out.json    # 结果 JSON 落盘（默认 .trae/workspace/）
+  python scripts/verify_sources.py --workers 12       # 并发数（默认 12）
+
+三重门禁（任一不过即判坏，不写入白名单）：
+  1. 连通/码率：首分片 ≥1200kbps，IPv4，无 ENDLIST，无切片循环占位
+  2. 视频轨：ffprobe -select_streams v:0 必须有 width×height（挡 /audio/ 纯音频假活）
+  3. 录像/实时：双采样 ≥20s，EXT-X-MEDIA-SEQUENCE / 首TS URL / 首TS MD5 / PROGRAM-DATE-TIME 全同=录像
+
+退出码：0 全部通过；2 存在坏源（调用方可据此决定是否重建）
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+
+# 项目规范：源验证一律 IPv4
+_orig = socket.getaddrinfo
+socket.getaddrinfo = lambda *a, **k: [r for r in _orig(*a, **k) if r[0] == socket.AF_INET]
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+MIN_KBPS = 1200
+BUDGET = 6.0
+CAP = 512 * 1024
+UA = {"User-Agent": "okhttp/3.15.3"}
+# 已知限速源（并发会被封，产生假阴性）→ 必须串行前置延迟
+BFGD_HOST = "120.76.248.139"
+
+
+def first_seg(playlist, base):
+    for line in playlist.splitlines():
+        line = line.strip()
+        if line and not line.startswith("#"):
+            return urllib.parse.urljoin(base, line)
+    return None
+
+
+def pull(url, budget=BUDGET, cap=CAP):
+    t0, total = time.time(), 0
+    req = urllib.request.Request(url, headers=UA)
+    with urllib.request.urlopen(req, timeout=budget) as r:
+        while total < cap:
+            chunk = r.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if time.time() - t0 > budget:
+                break
+    return total, max(time.time() - t0, 0.001)
+
+
+def measure(url):
+    """门禁①：返回 (kbps, note)"""
+    try:
+        req = urllib.request.Request(url, headers=UA)
+        with urllib.request.urlopen(req, timeout=BUDGET) as r:
+            body = r.read(20000).decode("utf-8", "ignore")
+        if "#EXT-X-ENDLIST" in body:
+            return 0, "ENDLIST占位"
+        if "#EXTM3U" in body:
+            seg = first_seg(body, url)
+            if not seg:
+                return 0, "无分片(空列表)"
+            total, cost = pull(seg)
+        else:
+            total, cost = pull(url)
+        if total < 5000:
+            return 0, "数据太少"
+        return total * 8 / cost / 1000, "ok"
+    except Exception as e:
+        return 0, type(e).__name__
+
+
+def probe_video(url):
+    """门禁②：返回 (has_video, "WxH"|"", note)"""
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=width,height", "-of", "json",
+             "-user_agent", "okhttp/3.15.3",
+             "-analyzeduration", "5000000", "-probesize", "2000000", url],
+            capture_output=True, text=True, timeout=25)
+        st = json.loads(out.stdout or "{}").get("streams") or []
+        if st:
+            return True, f"{st[0].get('width')}x{st[0].get('height')}", ""
+        return False, "", "无视频流"
+    except subprocess.TimeoutExpired:
+        return None, "", "ffprobe超时"
+    except Exception as e:
+        return None, "", type(e).__name__
+
+
+def loop_check(url, gap=20):
+    """门禁③：返回 (is_loop, note)；None 表示无法判定"""
+    try:
+        snaps = []
+        for i in range(2):
+            req = urllib.request.Request(url, headers=UA)
+            with urllib.request.urlopen(req, timeout=10) as r:
+                body = r.read(30000).decode("utf-8", "ignore")
+            seq = re.search(r"EXT-X-MEDIA-SEQUENCE:(\d+)", body)
+            dt = re.search(r"EXT-X-PROGRAM-DATE-TIME:(\S+)", body)
+            seg = first_seg(body, url)
+            md5 = ""
+            if seg:
+                try:
+                    req2 = urllib.request.Request(seg, headers=UA)
+                    with urllib.request.urlopen(req2, timeout=8) as r2:
+                        md5 = hashlib.md5(r2.read(262144)).hexdigest()
+                except Exception:
+                    md5 = "err"
+            snaps.append((seq.group(1) if seq else "", seg, md5, dt.group(1) if dt else ""))
+            if i == 0:
+                time.sleep(gap)
+        if snaps[0] == snaps[1]:
+            return True, f"录像(seq={snaps[0][0]}四项全同)"
+        moved = [n for n, k in (("seq", 0), ("ts_url", 1), ("ts_md5", 2), ("dt", 3)) if snaps[0][k] != snaps[1][k]]
+        return False, "实时(" + ",".join(moved) + "变动)"
+    except Exception as e:
+        return None, type(e).__name__
+
+
+def check(item):
+    name, url = item
+    # 限速源串行延迟
+    if BFGD_HOST in url:
+        time.sleep(1.0)
+    kbps, note = measure(url)
+    if kbps < MIN_KBPS:
+        time.sleep(0.8)
+        k2, note2 = measure(url)
+        if k2 > kbps:
+            kbps, note = k2, note2
+    row = {"name": name, "url": url, "kbps": round(kbps), "res": "", "note": note}
+    if kbps < MIN_KBPS:
+        row["verdict"] = "dead"
+        return row
+    has_v, res, vnote = probe_video(url)
+    if has_v is False:
+        row["verdict"] = "audio-only"
+        row["note"] = vnote
+        return row
+    if has_v is None:
+        row["verdict"] = "video-unknown"
+        row["note"] = vnote
+    else:
+        row["res"] = res
+    is_loop, lnote = loop_check(url)
+    row["loop"] = lnote
+    if is_loop:
+        row["verdict"] = "loop"
+    elif is_loop is None:
+        row["verdict"] = row.get("verdict", "loop-unknown")
+    else:
+        row["verdict"] = "video-ok"
+    return row
+
+
+def parse_m3u(path):
+    lines = open(path, encoding="utf-8", errors="ignore").read().splitlines()
+    jobs = []
+    for i, l in enumerate(lines):
+        if l.startswith("http") and i > 0 and lines[i - 1].startswith("#EXTINF"):
+            jobs.append((lines[i - 1].split(",", 1)[-1], l.strip()))
+    return jobs
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--m3u", default=os.path.join(ROOT, "sources", "final.m3u"))
+    ap.add_argument("--workers", type=int, default=12)
+    ap.add_argument("--json", default=os.path.join(ROOT, ".trae", "workspace", "verify_result.json"))
+    args = ap.parse_args()
+
+    if not os.path.exists(args.m3u):
+        raise SystemExit(f"[错误] 找不到 {args.m3u}")
+    jobs = parse_m3u(args.m3u)
+    if not jobs:
+        raise SystemExit("[错误] 未解析到频道")
+    print(f"体检 {len(jobs)} 台，{args.workers} 线程，三重门禁…", flush=True)
+
+    rows = []
+    with ThreadPoolExecutor(max_workers=args.workers) as ex:
+        for i, r in enumerate(ex.map(check, jobs), 1):
+            rows.append(r)
+            print(f"[{i:3d}/{len(jobs)}] {r['verdict']:13s} {r['name'][:16]:18s} "
+                  f"{r['kbps']:6d}kbps {r['res']:9s} {r.get('loop','')}", flush=True)
+
+    os.makedirs(os.path.dirname(args.json), exist_ok=True)
+    alive = [r for r in rows if r["verdict"] == "video-ok"]
+    bad = [r for r in rows if r["verdict"] != "video-ok"]
+    payload = {"_meta": {"ran_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                          "total": len(rows), "ok": len(alive), "bad": len(bad)},
+               "rows": rows}
+    with open(args.json, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=1)
+
+    # 日报
+    report = os.path.join(ROOT, ".trae", "workspace", "alive.report.md")
+    with open(report, "w", encoding="utf-8") as f:
+        f.write(f"# 直播源体检日报 {payload['_meta']['ran_at']}\n\n")
+        f.write(f"- 总数 {len(rows)}｜三重通过 {len(alive)}｜坏源 {len(bad)}\n\n")
+        if bad:
+            f.write("## 坏源清单（需换源）\n\n")
+            for r in bad:
+                f.write(f"- [{r['verdict']}] {r['name']}（{r['kbps']}kbps {r['res']} {r.get('loop','')} {r['note']}）\n")
+        else:
+            f.write("全部通过。\n")
+
+    print(f"\n===== 总 {len(rows)}  三重通过 {len(alive)}  坏源 {len(bad)} =====")
+    print(f"结果: {args.json}")
+    print(f"日报: {report}")
+    return 0 if not bad else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
