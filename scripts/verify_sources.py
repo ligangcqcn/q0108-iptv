@@ -13,13 +13,14 @@
   2. 视频轨：ffprobe -select_streams v:0 必须有 width×height（挡 /audio/ 纯音频假活）
   3. 录像/实时：双采样 ≥20s，EXT-X-MEDIA-SEQUENCE / 首TS URL / 首TS MD5 / PROGRAM-DATE-TIME 全同=录像
 
-退出码：0 全部通过；2 存在坏源（调用方可据此决定是否重建）
+退出码：0 全部通过；2 存在坏源；1 启动失败（m3u 缺失/无频道/ffprobe 不可用）
 """
 import argparse
 import hashlib
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -39,6 +40,42 @@ CAP = 512 * 1024
 UA = {"User-Agent": "okhttp/3.15.3"}
 # 已知限速源（并发会被封，产生假阴性）→ 必须串行前置延迟
 BFGD_HOST = "120.76.248.139"
+
+
+def locate_ffprobe():
+    """计划任务/云端环境 PATH 可能缺 ffprobe：先 which，再查常见安装目录。
+
+    返回可执行路径；找不到返回 None（由调用方决定失败方式）。
+    """
+    p = shutil.which("ffprobe")
+    if p:
+        return p
+    here = os.path.dirname(os.path.abspath(sys.executable))
+    pats = [
+        r"C:\Program Files\ffmpeg\bin\ffprobe.exe",
+        os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\WinGet\Packages"),
+        os.path.expandvars(r"%LOCALAPPDATA%\Programs\ffmpeg\bin\ffprobe.exe"),
+        os.path.join(os.path.dirname(here), "bin", "ffprobe.exe"),
+        os.path.join(here, "Library", "bin", "ffprobe.exe"),  # conda win
+        "/usr/bin/ffprobe",
+        "/usr/local/bin/ffprobe",
+    ]
+    for pat in pats[:-2]:
+        if os.path.isfile(pat):
+            return pat
+    for pat in pats[-2:]:
+        if os.path.isfile(pat):
+            return pat
+    # WinGet 包目录是嵌套结构，最后按目录搜
+    wg = pats[1]
+    if os.path.isdir(wg):
+        for root, _, files in os.walk(wg):
+            if "ffprobe.exe" in files:
+                return os.path.join(root, "ffprobe.exe")
+    return None
+
+
+FFPROBE = locate_ffprobe()
 
 
 def first_seg(playlist, base):
@@ -109,7 +146,7 @@ def probe_video(url):
     """
     try:
         out = subprocess.run(
-            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+            [FFPROBE, "-v", "error", "-select_streams", "v:0",
              "-show_entries", "stream=width,height", "-of", "json",
              "-user_agent", "okhttp/3.15.3",
              "-analyzeduration", "5000000", "-probesize", "2000000", url],
@@ -222,11 +259,14 @@ def main():
     ap.add_argument("--json", default=os.path.join(ROOT, ".trae", "workspace", "verify_result.json"))
     args = ap.parse_args()
 
+    if FFPROBE is None:
+        raise SystemExit("[错误] ffprobe 不可用（PATH 与常见安装目录均未找到），体检无法进行")
     if not os.path.exists(args.m3u):
         raise SystemExit(f"[错误] 找不到 {args.m3u}")
     jobs = parse_m3u(args.m3u)
     if not jobs:
         raise SystemExit("[错误] 未解析到频道")
+    print(f"ffprobe: {FFPROBE}", flush=True)
     print(f"体检 {len(jobs)} 台，{args.workers} 线程，三重门禁…", flush=True)
 
     rows = []
