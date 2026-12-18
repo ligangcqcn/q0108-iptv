@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
-"""直播源运维体检（三重门禁）· L2 工具
+"""直播源运维体检（三重门禁+截图验证）· L2 工具
 
-何时读：定期运维、用户反馈"某台看不了/放录像/4K死机"、准备重建 final.m3u 前。
+何时读：定期运维、用户反馈"某台看不了/放录像/4K死机"、准备重建 final.m3u 前、内容一致性核对。
 用法：
-  python scripts/verify_sources.py                    # 体检 sources/final.m3u，出报告
-  python scripts/verify_sources.py --m3u xxx.m3u      # 体检指定文件
-  python scripts/verify_sources.py --json out.json    # 结果 JSON 落盘（默认 .trae/workspace/）
-  python scripts/verify_sources.py --workers 12       # 并发数（默认 12）
+  python scripts/verify_sources.py                              # 体检 sources/final.m3u，出报告
+  python scripts/verify_sources.py --m3u xxx.m3u                # 体检指定文件
+  python scripts/verify_sources.py --json out.json              # 结果 JSON 落盘（默认 .trae/workspace/）
+  python scripts/verify_sources.py --workers 12                 # 并发数（默认 12）
+  python scripts/verify_sources.py --screenshot                 # 启用截图验证（需 ffmpeg + ADB）
+  python scripts/verify_sources.py --screenshot-dir DIR         # 截图保存目录（默认 screenshots/live_YYYYMMDD）
+  python scripts/verify_sources.py --box-ip 192.168.1.102       # 盒子 IP（用于 ADB 截图对比）
 
 三重门禁（任一不过即判坏，不写入白名单）：
   1. 连通/码率：首分片 ≥1200kbps，IPv4，无 ENDLIST，无切片循环占位
   2. 视频轨：ffprobe -select_streams v:0 必须有 width×height（挡 /audio/ 纯音频假活）
   3. 录像/实时：双采样 ≥20s，EXT-X-MEDIA-SEQUENCE / 首TS URL / 首TS MD5 / PROGRAM-DATE-TIME 全同=录像
+
+四重门禁（--screenshot 启用）：
+  4. 内容一致性：ffmpeg 录制 5s → 关键帧截图 → 可选 ADB 盒子端截图 → 感知哈希比对/人工复核
 
 退出码：0 全部通过；2 存在坏源；1 启动失败（m3u 缺失/无频道/ffprobe 不可用）
 """
@@ -28,6 +34,7 @@ import time
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 
 # 项目规范：源验证一律 IPv4
 _orig = socket.getaddrinfo
@@ -40,6 +47,10 @@ CAP = 512 * 1024
 UA = {"User-Agent": "okhttp/3.15.3"}
 # 已知限速源（并发会被封，产生假阴性）→ 必须串行前置延迟
 BFGD_HOST = "120.76.248.139"
+
+# 截图相关
+SCREENSHOT_DURATION = 5  # 录制秒数
+SCREENSHOT_DIR_DEFAULT = os.path.join(ROOT, "screenshots", f"live_{datetime.now().strftime('%Y%m%d')}")
 
 
 def locate_ffprobe():
@@ -243,6 +254,69 @@ def check(item):
     return row
 
 
+def capture_screenshot_ffmpeg(url, out_path, duration=SCREENSHOT_DURATION):
+    """用 ffmpeg 录制流并提取关键帧截图"""
+    try:
+        os.makedirs(os.path.dirname(out_path), exist_ok=True)
+        cmd = [
+            "ffmpeg", "-v", "error", "-y",
+            "-user_agent", "okhttp/3.15.3",
+            "-analyzeduration", "5000000", "-probesize", "2000000",
+            "-i", url,
+            "-t", str(duration),
+            "-vf", "select='eq(pict_type,I)',scale=640:360",
+            "-frames:v", "1",
+            "-q:v", "2",
+            out_path
+        ]
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=duration + 15)
+        if result.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 1000:
+            return True, ""
+        return False, result.stderr[:200]
+    except subprocess.TimeoutExpired:
+        return False, "ffmpeg 截图超时"
+    except Exception as e:
+        return False, str(e)[:200]
+
+
+def capture_screenshot_adb(box_ip, out_path):
+    """用 ADB 从盒子截图（需盒子在线、已授权）"""
+    try:
+        os.makedirs(os.path.dirname(out_path), exist_ok=True)
+        adb_path = os.path.join(ROOT, "tools", "adb", "adb.exe")
+        if not os.path.exists(adb_path):
+            return False, "ADB 不存在"
+        # 盒子端截图到 /sdcard/screen.png 然后 pull
+        subprocess.run([adb_path, "-s", f"{box_ip}:5555", "shell", "screencap", "-p", "/sdcard/screen.png"],
+                       capture_output=True, timeout=10)
+        result = subprocess.run([adb_path, "-s", f"{box_ip}:5555", "pull", "/sdcard/screen.png", out_path],
+                                capture_output=True, text=True, timeout=10)
+        if result.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 1000:
+            return True, ""
+        return False, result.stderr[:200]
+    except Exception as e:
+        return False, str(e)[:200]
+
+
+def phash_similarity(img1_path, img2_path):
+    """计算两图感知哈希相似度（0-1，越大越像），需 PIL"""
+    try:
+        from PIL import Image
+        import numpy as np
+        def phash(img):
+            img = img.resize((32, 32), Image.Resampling.LANCZOS).convert('L')
+            arr = np.array(img, dtype=np.float32)
+            dct = np.fft.dct(np.fft.dct(arr, axis=0), axis=1)
+            low = dct[:8, :8]
+            median = np.median(low)
+            return (low > median).astype(int).flatten()
+        h1 = phash(Image.open(img1_path))
+        h2 = phash(Image.open(img2_path))
+        return 1.0 - np.sum(h1 != h2) / 64.0
+    except Exception:
+        return None
+
+
 def parse_m3u(path):
     lines = open(path, encoding="utf-8", errors="ignore").read().splitlines()
     jobs = []
@@ -257,6 +331,10 @@ def main():
     ap.add_argument("--m3u", default=os.path.join(ROOT, "sources", "final.m3u"))
     ap.add_argument("--workers", type=int, default=12)
     ap.add_argument("--json", default=os.path.join(ROOT, ".trae", "workspace", "verify_result.json"))
+    # 截图验证参数
+    ap.add_argument("--screenshot", action="store_true", help="启用截图验证（四重门禁）")
+    ap.add_argument("--screenshot-dir", default=SCREENSHOT_DIR_DEFAULT, help="截图保存目录")
+    ap.add_argument("--box-ip", help="盒子 IP（用于 ADB 截图对比，如 192.168.1.102）")
     args = ap.parse_args()
 
     if FFPROBE is None:
@@ -267,7 +345,8 @@ def main():
     if not jobs:
         raise SystemExit("[错误] 未解析到频道")
     print(f"ffprobe: {FFPROBE}", flush=True)
-    print(f"体检 {len(jobs)} 台，{args.workers} 线程，三重门禁…", flush=True)
+    gate = "四重" if args.screenshot else "三重"
+    print(f"体检 {len(jobs)} 台，{args.workers} 线程，{gate}门禁…", flush=True)
 
     rows = []
     with ThreadPoolExecutor(max_workers=args.workers) as ex:
@@ -275,6 +354,40 @@ def main():
             rows.append(r)
             print(f"[{i:3d}/{len(jobs)}] {r['verdict']:13s} {r['name'][:16]:18s} "
                   f"{r['kbps']:6d}kbps {r['res']:9s} {r.get('loop','')}", flush=True)
+
+    # 四重门禁：截图验证（仅对 video-ok 的源）
+    if args.screenshot:
+        print("\n=== 四重门禁：截图验证 ===", flush=True)
+        screenshot_dir = args.screenshot_dir
+        os.makedirs(screenshot_dir, exist_ok=True)
+        for r in rows:
+            if r["verdict"] != "video-ok":
+                r["screenshot"] = {"status": "skipped", "reason": "非 video-ok"}
+                continue
+            name_safe = re.sub(r'[\\/:*?"<>|]', "_", r["name"])
+            ts = datetime.now().strftime("%H%M%S")
+            ffmpeg_path = os.path.join(screenshot_dir, f"{name_safe}_{ts}_ffmpeg.jpg")
+            ok1, err1 = capture_screenshot_ffmpeg(r["url"], ffmpeg_path)
+            r["screenshot"] = {
+                "ffmpeg": {"path": ffmpeg_path if ok1 else None, "ok": ok1, "error": err1},
+                "adbd": None
+            }
+            if ok1:
+                print(f"  [截图] {r['name']} ffmpeg OK -> {ffmpeg_path}", flush=True)
+            else:
+                print(f"  [截图] {r['name']} ffmpeg 失败: {err1}", flush=True)
+
+            # ADB 盒子端截图对比
+            if args.box_ip:
+                adb_path = os.path.join(screenshot_dir, f"{name_safe}_{ts}_adbd.jpg")
+                ok2, err2 = capture_screenshot_adb(args.box_ip, adb_path)
+                r["screenshot"]["adbd"] = {"path": adb_path if ok2 else None, "ok": ok2, "error": err2}
+                if ok2:
+                    sim = phash_similarity(ffmpeg_path, adb_path)
+                    r["screenshot"]["similarity"] = sim
+                    print(f"  [截图] {r['name']} ADB OK -> {adb_path} 相似度={sim:.2f}" if sim else f"  [截图] {r['name']} ADB OK -> {adb_path}", flush=True)
+                else:
+                    print(f"  [截图] {r['name']} ADB 失败: {err2}", flush=True)
 
     out_dir = os.path.dirname(os.path.abspath(args.json))
     os.makedirs(out_dir, exist_ok=True)
