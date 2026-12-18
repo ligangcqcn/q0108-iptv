@@ -285,7 +285,9 @@ def capture_screenshot_adb(box_ip, out_path):
         os.makedirs(os.path.dirname(out_path), exist_ok=True)
         adb_path = os.path.join(ROOT, "tools", "adb", "adb.exe")
         if not os.path.exists(adb_path):
-            return False, "ADB 不存在"
+            adb_path = shutil.which("adb") or ""
+        if not adb_path:
+            return False, "ADB 不存在（tools/adb 与 PATH 均无）"
         # 盒子端截图到 /sdcard/screen.png 然后 pull
         subprocess.run([adb_path, "-s", f"{box_ip}:5555", "shell", "screencap", "-p", "/sdcard/screen.png"],
                        capture_output=True, timeout=10)
@@ -332,9 +334,10 @@ def main():
     ap.add_argument("--workers", type=int, default=12)
     ap.add_argument("--json", default=os.path.join(ROOT, ".trae", "workspace", "verify_result.json"))
     # 截图验证参数
-    ap.add_argument("--screenshot", action="store_true", help="启用截图验证（四重门禁）")
-    ap.add_argument("--screenshot-dir", default=SCREENSHOT_DIR_DEFAULT, help="截图保存目录")
-    ap.add_argument("--box-ip", help="盒子 IP（用于 ADB 截图对比，如 192.168.1.102）")
+    ap.add_argument("--screenshot", action="store_true",
+                    help="启用截图验证（只给报告加 screenshot 字段，不改三重门禁判定；需 ffmpeg）")
+    ap.add_argument("--screenshot-dir", default=SCREENSHOT_DIR_DEFAULT, help="截图保存目录（默认 screenshots/live_YYYYMMDD）")
+    ap.add_argument("--box-ip", help="盒子 IP（ADB 抓盒端当前画面做对比；不会自动切台，需人工切台）")
     args = ap.parse_args()
 
     if FFPROBE is None:
@@ -385,7 +388,10 @@ def main():
                 if ok2:
                     sim = phash_similarity(ffmpeg_path, adb_path)
                     r["screenshot"]["similarity"] = sim
-                    print(f"  [截图] {r['name']} ADB OK -> {adb_path} 相似度={sim:.2f}" if sim else f"  [截图] {r['name']} ADB OK -> {adb_path}", flush=True)
+                    if sim is not None:
+                        print(f"  [截图] {r['name']} ADB OK -> {adb_path} 相似度={sim:.2f}", flush=True)
+                    else:
+                        print(f"  [截图] {r['name']} ADB OK -> {adb_path} (相似度不可算：缺 PIL/numpy)", flush=True)
                 else:
                     print(f"  [截图] {r['name']} ADB 失败: {err2}", flush=True)
 
